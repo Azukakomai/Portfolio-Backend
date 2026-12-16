@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main as main_module
+from app import rag as rag_module
 from app.config import DATA_DIR, settings
 from app.rag import _rrf_fuse, load_index, tokenize
 from build_index import parse_chunks
@@ -46,6 +47,66 @@ def test_rrf_fuse_rewards_agreement() -> None:
     )
     assert [index for index, _ in fused] == [0, 2, 1]
     assert fused[0][1] > fused[1][1]
+
+
+def test_embed_query_config_normalization_and_client_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class FakeModels:
+        def embed_content(self, **kwargs: object) -> SimpleNamespace:
+            captured.update(kwargs)
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[3.0, 4.0])]
+            )
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.models = FakeModels()
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    fake_client = FakeClient()
+    monkeypatch.setattr(rag_module, "_gemini_client", lambda: fake_client)
+
+    vector = rag_module.embed_query("What did Azka build?")
+
+    assert captured["model"] == settings.embedding_model
+    config = captured["config"]
+    assert config.task_type == "RETRIEVAL_QUERY"
+    assert config.output_dimensionality == settings.embedding_dimensions
+    assert fake_client.closed is True
+    assert vector.tolist() == pytest.approx([0.6, 0.8])
+    assert float((vector**2).sum()) == pytest.approx(1.0)
+
+
+def test_retrieve_chunks_hybrid_fusion_returns_unique_top_k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import numpy as np
+
+    bundle = load_index()
+    target = next(
+        index
+        for index, chunk in enumerate(bundle.chunks)
+        if chunk["id"] == "experience-medco"
+    )
+    monkeypatch.setattr(
+        rag_module,
+        "embed_query",
+        lambda query: np.asarray(bundle.embeddings[target], dtype=np.float32),
+    )
+
+    results = rag_module.retrieve_chunks("PT Medco IDR 58 Billion", top_k=4)
+
+    assert len(results) == 4
+    assert len({result["id"] for result in results}) == 4
+    assert results[0]["id"] == "experience-medco"
+    # Each ranking contributes at most 1 / (rrf_k + 1); scores are rounded.
+    assert all(0.0 < result["score"] <= 2.0 / 60 for result in results)
 
 
 @pytest.fixture()

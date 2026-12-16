@@ -92,14 +92,22 @@ def _extract_vectors(response: Any) -> list[list[float]]:
 
 
 def embed_query(query: str) -> np.ndarray:
-    response = _gemini_client().models.embed_content(
-        model=settings.embedding_model,
-        contents=query,
-        config=types.EmbedContentConfig(
-            task_type="RETRIEVAL_QUERY",
-            output_dimensionality=settings.embedding_dimensions,
-        ),
-    )
+    # Keep a strong reference to the client for the whole request and close it
+    # afterwards. Chaining `genai.Client(...).models.embed_content(...)` lets
+    # the temporary client get garbage-collected mid-request, which closes the
+    # underlying HTTP client and raises "Cannot send a request...".
+    client = _gemini_client()
+    try:
+        response = client.models.embed_content(
+            model=settings.embedding_model,
+            contents=query,
+            config=types.EmbedContentConfig(
+                task_type="RETRIEVAL_QUERY",
+                output_dimensionality=settings.embedding_dimensions,
+            ),
+        )
+    finally:
+        client.close()
     vectors = _extract_vectors(response)
     vector = np.asarray(vectors[0], dtype=np.float32)
     norm = np.linalg.norm(vector)
